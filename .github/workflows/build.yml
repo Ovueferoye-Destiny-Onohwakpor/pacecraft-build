@@ -1,0 +1,370 @@
+name: Build CinePulse
+
+# Builds the CinePulse Studio Android app from the repo that Google AI Studio syncs.
+# AI Studio only ever touches the SOURCE repo; this repo holds the build setup, so nothing
+# here can be overwritten by AI Studio.
+#
+# Triggers
+#   - every 3 hours: builds the latest source commit, but only if it has not been built yet
+#   - manual (Actions > Build CinePulse > Run workflow): always builds. You can choose any
+#     branch, tag or commit SHA, e.g. the last known-good commit when the newest one is broken.
+#
+# Lessons carried over from the first workflow (each was a real failure):
+#  1. AI Studio exports have no gradlew / gradle-wrapper.jar      -> install Gradle ourselves
+#  2. debug.keystore is gitignored but required for debug signing -> restore / generate it
+#  3. step-level `env` is invisible to that step's `if`           -> secrets are checked in bash
+#  4. AI Studio strips google-services.json before every commit   -> GOOGLE_SERVICES_JSON secret
+#  5. a stale secret silently overrode a correct file             -> pick whichever MATCHES the app id
+#  6. preflight regex broke when applicationId became a variable  -> tolerant parsing, never crash
+#  7. Node 20 actions are deprecated                              -> current action majors
+#  8. Google Sign-In needs the signing SHA-1 registered           -> fingerprint is checked and reported
+#  9. AI Studio's sync deleted the workflow from its own repo     -> the workflow lives in THIS repo
+
+on:
+  schedule:
+    - cron: '17 * * * *'   # minute 17 of every 3rd hour, UTC. Edit to change the frequency.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit SHA of the source repo to build'
+        type: string
+        default: 'main'
+      build_release:
+        description: 'Also build signed release APK + AAB (needs release signing secrets)'
+        type: boolean
+        default: false
+      run_tests:
+        description: 'Run unit tests (non-blocking)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-cinepulse
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The AI Studio-synced repo (same GitHub account as this repo). Change if yours is named differently.
+  SOURCE_REPO: ${{ github.repository_owner }}/cinepulse
+
+jobs:
+  # Cheap job: finds the commit to build and decides whether a build is needed.
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - name: Resolve source commit
+        id: resolve
+        env:
+          SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          if [ -z "$SOURCE_REPO_TOKEN" ]; then
+            echo "::error::Secret SOURCE_REPO_TOKEN is missing. Add a fine-grained token with read-only Contents access to $SOURCE_REPO."
+            exit 1
+          fi
+          url="https://x-access-token:${SOURCE_REPO_TOKEN}@github.com/${SOURCE_REPO}.git"
+          if ! git ls-remote --exit-code "$url" HEAD >/dev/null 2>&1; then
+            echo "::error::Cannot read $SOURCE_REPO. The token is missing access, has expired, or the repo name is wrong."
+            exit 1
+          fi
+          resolve() { git ls-remote "$url" "$1" | awk 'NR==1{print $1}'; }
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$REF"
+          else
+            sha=$(resolve "refs/heads/$REF")
+            [ -n "$sha" ] || sha=$(resolve "refs/tags/$REF^{}")
+            [ -n "$sha" ] || sha=$(resolve "refs/tags/$REF")
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::Could not find '$REF' in $SOURCE_REPO (branch, tag or full 40-character commit SHA)."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "Source: $SOURCE_REPO @ $REF = $sha"
+
+      # A tiny cache entry named after the commit is the "already built" marker.
+      - name: Already built this commit?
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          path: built-marker.txt
+          key: built-${{ steps.resolve.outputs.sha }}
+          lookup-only: true
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          HIT: ${{ steps.lookup.outputs.cache-hit }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          short="${SHA:0:7}"
+          if [ "$EVENT" != "schedule" ] || [ "$HIT" != "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT" = "schedule" ]; then why="NEW commit $short has not been built yet -> building"
+            else why="manual run -> building commit $short"; fi
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            why="no change: commit $short was already built -> build job skipped (this is normal)"
+          fi
+          echo "$why"
+          {
+            echo "### Detect result"
+            echo "Source: $SOURCE_REPO @ $short"
+            echo "$why"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source (AI Studio repo)
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.detect.outputs.sha }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+
+      # Must come second: the source checkout cleans the workspace.
+      - name: Checkout build repo (for overlay)
+        uses: actions/checkout@v5
+        with:
+          path: _build
+          persist-credentials: false
+
+      # Shows what GitHub actually has. Fails only if a core build file is missing.
+      - name: Repo snapshot
+        run: |
+          {
+            echo "### Source"
+            echo "$SOURCE_REPO @ $(git rev-parse --short HEAD)"
+            git log -1 --format='%s (%an, %ar)'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Source commit: $(git log -1 --format='%H %s')"
+          echo "Tracked files: $(git ls-files | wc -l)   Kotlin files: $(git ls-files '*.kt' | wc -l)"
+          echo "--- top level"
+          git ls-files | cut -d/ -f1 | sort | uniq -c | sort -rn
+          echo "--- app/src/main/java/com/example layout (files per folder)"
+          git ls-files 'app/src/main/java/com/example/*' | sed -E 's#app/src/main/java/com/example/?##' | xargs -n1 dirname | sort | uniq -c
+          echo "--- required build files"
+          missing=0
+          for f in settings.gradle.kts build.gradle.kts gradle/libs.versions.toml \
+                   gradle/wrapper/gradle-wrapper.properties app/build.gradle.kts \
+                   app/src/main/AndroidManifest.xml; do
+            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then echo "OK       $f"
+            else echo "::error::MISSING required file: $f"; missing=1; fi
+          done
+          echo "--- optional files"
+          for f in gradlew gradle/wrapper/gradle-wrapper.jar app/google-services.json \
+                   app/src/main/res/values/firebase_applet_config.xml; do
+            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then echo "in repo      $f"
+            else echo "NOT in repo  $f"; fi
+          done
+          [ "$missing" = 0 ]
+
+      # Files in this repo's overlay/ folder are copied over the source before building.
+      # Use it only for build-time fixes; leave it empty otherwise.
+      - name: Apply overlay
+        run: |
+          if [ -n "$(find _build/overlay -type f ! -name .gitkeep 2>/dev/null)" ]; then
+            (cd _build/overlay && find . -type f ! -name .gitkeep -exec cp --parents -t "$GITHUB_WORKSPACE" {} +)
+            echo "Overlay applied:"
+            find _build/overlay -type f ! -name .gitkeep | sed 's#^_build/overlay/#  #'
+          else
+            echo "No overlay files; building the source as-is."
+          fi
+
+      # AGP 9.x and Gradle 9.x both require JDK 17 or newer.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Decide how to run Gradle
+        id: gradle
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "setup_version=wrapper" >> "$GITHUB_OUTPUT"
+            echo "Using the committed Gradle wrapper"
+          else
+            v=$(sed -n 's#^distributionUrl=.*gradle-\([0-9][0-9.]*\)-\(bin\|all\)\.zip.*#\1#p' gradle/wrapper/gradle-wrapper.properties)
+            v=${v:-9.3.1}
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
+            echo "setup_version=$v" >> "$GITHUB_OUTPUT"
+            echo "No gradlew found; installing Gradle $v"
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: ${{ steps.gradle.outputs.setup_version }}
+
+      # Picks the google-services.json that matches the app's applicationId. Considers the
+      # secret and any file in the source, so a stale secret can no longer break a good file.
+      - name: Prepare google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          gradle = pathlib.Path("app/build.gradle.kts").read_text()
+          app_id = None
+          for pat in (r'applicationId\s*=\s*"([^"]+)"', r'lockedPackageId\s*=\s*"([^"]+)"'):
+              m = re.search(pat, gradle)
+              if m:
+                  app_id = m.group(1)
+                  break
+          print("applicationId:", app_id or "(could not detect; skipping package match)")
+
+          def packages(text):
+              try:
+                  return {c["client_info"]["android_client_info"]["package_name"]
+                          for c in json.loads(text)["client"]}
+              except Exception:
+                  return None
+
+          target = pathlib.Path("app/google-services.json")
+          candidates = []
+          secret = os.environ.get("GOOGLE_SERVICES_JSON", "").strip()
+          if secret:
+              candidates.append(("GOOGLE_SERVICES_JSON secret", secret))
+          if target.exists():
+              candidates.append(("app/google-services.json from the source repo", target.read_text()))
+          if not candidates:
+              fail("No google-services.json. AI Studio removes it before committing, so add its full contents as the GOOGLE_SERVICES_JSON secret in THIS repo.")
+
+          chosen = None
+          for label, text in candidates:
+              pk = packages(text)
+              print(f"- {label}:", "INVALID JSON" if pk is None else sorted(pk))
+              if chosen is None and pk is not None and (app_id is None or app_id in pk):
+                  chosen = (label, text)
+
+          if not chosen:
+              fail(f"No google-services.json source has a client for {app_id}. "
+                   "The GOOGLE_SERVICES_JSON secret is stale: replace it with the file downloaded from Firebase for this package.")
+          target.write_text(chosen[1])
+          print("Using:", chosen[0])
+          if len(candidates) > 1 and chosen[0] != candidates[0][0]:
+              print(f"::warning::{candidates[0][0]} does not match {app_id}; it was ignored. Update or delete it.")
+          PY
+
+      # app/build.gradle.kts signs debug builds with ${rootDir}/debug.keystore (gitignored).
+      - name: Prepare debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+            echo "Restored debug keystore from secret"
+          else
+            keytool -genkeypair -keystore debug.keystore \
+              -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "::warning::DEBUG_KEYSTORE_BASE64 not set: generated a throwaway key. APKs from this run cannot update earlier installs and Google Sign-In will not match Firebase."
+          fi
+
+      - name: Check signing fingerprint against Firebase
+        run: |
+          sha=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null \
+                | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | tr -d ':' | tr 'A-F' 'a-f')
+          if [ -z "$sha" ]; then
+            echo "::warning::Could not read the debug keystore SHA-1; skipping the Firebase fingerprint check."
+          else
+            echo "Debug keystore SHA-1: $sha"
+            if grep -qi "\"certificate_hash\": *\"$sha\"" app/google-services.json; then
+              echo "SHA-1 is registered in google-services.json: Google Sign-In will work."
+            else
+              echo "::warning::This keystore's SHA-1 ($sha) is not in google-services.json. Google Sign-In will be rejected until you add it in Firebase (Project settings > your Android app > Add fingerprint) and update the GOOGLE_SERVICES_JSON secret."
+            fi
+          fi
+
+      # compileSdk is API 36.1, which AGP downloads on demand once licenses are accepted.
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build debug APK
+        run: ${{ steps.gradle.outputs.cmd }} assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: cinepulse-debug-${{ needs.detect.outputs.short_sha }}-run${{ github.run_number }}
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Unit tests (non-blocking)
+        if: ${{ inputs.run_tests }}
+        continue-on-error: true
+        run: ${{ steps.gradle.outputs.cmd }} testDebugUnitTest --stacktrace
+
+      # Release: only when "build_release" is ticked in a manual run.
+      - name: Build signed release APK + AAB
+        if: ${{ inputs.build_release }}
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for name in RELEASE_KEYSTORE_BASE64 STORE_PASSWORD KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret $name (needed for release builds)"
+              exit 1
+            fi
+          done
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/my-upload-key.jks"
+          export KEYSTORE_PATH="$GITHUB_WORKSPACE/my-upload-key.jks"
+          ${{ steps.gradle.outputs.cmd }} assembleRelease bundleRelease --stacktrace
+
+      - name: Upload release artifacts
+        if: ${{ inputs.build_release }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: cinepulse-release-${{ needs.detect.outputs.short_sha }}-run${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-reports-${{ needs.detect.outputs.short_sha }}-run${{ github.run_number }}
+          path: |
+            **/build/reports/
+          if-no-files-found: ignore
+
+      # Marks the commit as attempted whether it passed or failed, so a broken commit is not
+      # rebuilt every 3 hours. After fixing a cause (secret, token), use Run workflow.
+      - name: Mark commit as built
+        if: ${{ !cancelled() }}
+        run: echo "${{ needs.detect.outputs.sha }}" > built-marker.txt
+
+      - name: Save built marker
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v5
+        with:
+          path: built-marker.txt
+          key: built-${{ needs.detect.outputs.sha }}
